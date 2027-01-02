@@ -75,3 +75,7 @@ target_link_libraries(benchmark agc)
 target_link_libraries(benchmark rrc)
 target_link_libraries(benchmark costas)
 target_link_libraries(benchmark clock_recovery)
+
+add_executable(rrc_test rrc_test.cc)
+target_link_libraries(rrc_test pthread)
+target_link_libraries(rrc_test rrc)

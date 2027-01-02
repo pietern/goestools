@@ -4,6 +4,8 @@
 
 #ifdef __ARM_NEON
 #include <arm_neon.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
 #endif
 
 #include <util/error.h>
@@ -60,6 +62,19 @@ std::vector<float> taps(int sampleRate, int symbolRate) {
   return taps;
 }
 
+#if !defined(__ARM_NEON) && defined(__SSE2__)
+
+// Pack two complex<float> samples (each 8 bytes) into one __m128 register
+// without strict-aliasing violations or MMX types.
+static inline __m128 loadTwoComplex(const float* a, const float* b) {
+  double d0, d1;
+  std::memcpy(&d0, a, sizeof(d0));
+  std::memcpy(&d1, b, sizeof(d1));
+  return _mm_castpd_ps(_mm_set_pd(d1, d0));
+}
+
+#endif
+
 } // namespace
 
 RRC::RRC(int decimation, int sampleRate, int symbolRate) :
@@ -113,21 +128,116 @@ void RRC::work(
   }
 }
 
+#elif defined(__SSE2__)
+
+void RRC::work(
+    size_t nsamples,
+    std::complex<float>* fi,
+    std::complex<float>* fo) {
+  const float* taps = taps_.data();
+  const size_t dec = static_cast<size_t>(decimation_);
+  const size_t nout = nsamples / dec;
+  const float* in = reinterpret_cast<const float*>(fi);
+  float* out = reinterpret_cast<float*>(fo);
+
+  if (dec == 1) {
+    // Accumulate 8 complex outputs (16 floats) in exact j = 0..NTAPS order.
+    size_t i = 0;
+    for (; i + 8 <= nout; i += 8) {
+      __m128 a0 = _mm_setzero_ps();
+      __m128 a1 = _mm_setzero_ps();
+      __m128 a2 = _mm_setzero_ps();
+      __m128 a3 = _mm_setzero_ps();
+      const float* p = in + 2 * i;
+      for (size_t j = 0; j < (NTAPS + 1); j++) {
+        const __m128 t = _mm_set1_ps(taps[j]);
+        const float* q = p + 2 * j;
+        a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_loadu_ps(q + 0), t));
+        a1 = _mm_add_ps(a1, _mm_mul_ps(_mm_loadu_ps(q + 4), t));
+        a2 = _mm_add_ps(a2, _mm_mul_ps(_mm_loadu_ps(q + 8), t));
+        a3 = _mm_add_ps(a3, _mm_mul_ps(_mm_loadu_ps(q + 12), t));
+      }
+      float* d = out + 2 * i;
+      _mm_storeu_ps(d + 0, a0);
+      _mm_storeu_ps(d + 4, a1);
+      _mm_storeu_ps(d + 8, a2);
+      _mm_storeu_ps(d + 12, a3);
+    }
+    for (; i < nout; i++) {
+      float ar = 0.0f;
+      float ai = 0.0f;
+      const float* p = in + 2 * i;
+      for (size_t j = 0; j < (NTAPS + 1); j++) {
+        const float t = taps[j];
+        ar += p[2 * j] * t;
+        ai += p[2 * j + 1] * t;
+      }
+      out[2 * i] = ar;
+      out[2 * i + 1] = ai;
+    }
+    return;
+  }
+
+  // Decimated path: accumulate 4 complex outputs (8 floats) per iteration.
+  const size_t stride = 2 * dec;
+  size_t i = 0;
+  for (; i + 4 <= nout; i += 4) {
+    __m128 a0 = _mm_setzero_ps();
+    __m128 a1 = _mm_setzero_ps();
+    const float* p0 = in + i * stride;
+    const float* p1 = p0 + stride;
+    const float* p2 = p1 + stride;
+    const float* p3 = p2 + stride;
+    for (size_t j = 0; j < (NTAPS + 1); j++) {
+      const __m128 t = _mm_set1_ps(taps[j]);
+      const size_t o = 2 * j;
+      const __m128 v0 = loadTwoComplex(p0 + o, p1 + o);
+      const __m128 v1 = loadTwoComplex(p2 + o, p3 + o);
+      a0 = _mm_add_ps(a0, _mm_mul_ps(v0, t));
+      a1 = _mm_add_ps(a1, _mm_mul_ps(v1, t));
+    }
+    float* d = out + 2 * i;
+    _mm_storeu_ps(d + 0, a0);
+    _mm_storeu_ps(d + 4, a1);
+  }
+  for (; i < nout; i++) {
+    float ar = 0.0f;
+    float ai = 0.0f;
+    const float* p = in + i * stride;
+    for (size_t j = 0; j < (NTAPS + 1); j++) {
+      const float t = taps[j];
+      ar += p[2 * j] * t;
+      ai += p[2 * j + 1] * t;
+    }
+    out[2 * i] = ar;
+    out[2 * i + 1] = ai;
+  }
+}
+
 #else
 
 void RRC::work(
     size_t nsamples,
     std::complex<float>* fi,
     std::complex<float>* fo) {
-  for (size_t i = 0; i < (nsamples / decimation_); i++) {
-    *fo = 0.0f;
-    for (size_t j = 0; j < (NTAPS + 1); j++) {
-      *fo += fi[j] * taps_[j];
-    }
+  const float* taps = taps_.data();
+  const size_t dec = static_cast<size_t>(decimation_);
+  const size_t nout = nsamples / dec;
+  const float* in = reinterpret_cast<const float*>(fi);
+  float* out = reinterpret_cast<float*>(fo);
+  const size_t stride = 2 * dec;
 
-    // Advance input/output cursors
-    fi += decimation_;
-    fo += 1;
+  for (size_t i = 0; i < nout; i++) {
+    float ar = 0.0f;
+    float ai = 0.0f;
+    const float* p = in + i * stride;
+    for (size_t j = 0; j < (NTAPS + 1); j++) {
+      const float t = taps[j];
+      ar += p[2 * j] * t;
+      ai += p[2 * j + 1] * t;
+    }
+    out[2 * i] = ar;
+    out[2 * i + 1] = ai;
   }
 }
 
@@ -146,20 +256,48 @@ void RRC::work(
   auto nsamples = input->size();
   ASSERT((nsamples % decimation_) == 0);
   output->resize(nsamples / decimation_);
-  tmp_.insert(tmp_.end(), input->begin(), input->end());
-  ASSERT(tmp_.size() == input->size() + NTAPS);
 
-  // Return read buffer (it has been copied into tmp_)
-  qin->pushRead(std::move(input));
-
-  // Do actual work
-  std::complex<float>* fi = tmp_.data();
+  const size_t dec = static_cast<size_t>(decimation_);
+  const size_t nout = nsamples / dec;
   std::complex<float>* fo = output->data();
-  work(nsamples, fi, fo);
+  std::complex<float>* inData = input->data();
 
-  // Keep final NTAPS samples around
-  tmp_.erase(tmp_.begin(), tmp_.end() - NTAPS);
-  ASSERT(tmp_.size() == NTAPS);
+  // For short blocks (<= 256 samples), copying into tmp_ avoids splitting
+  // across a tiny boundary stitch and scalar tail. For normal SDR blocks
+  // (e.g. 128K samples), stitch only the <= NTAPS boundary outputs and filter
+  // the interior directly from input->data().
+  if (nsamples <= 256) {
+    tmp_.insert(tmp_.end(), input->begin(), input->end());
+    ASSERT(tmp_.size() == input->size() + NTAPS);
+    work(nsamples, tmp_.data(), fo);
+    tmp_.erase(tmp_.begin(), tmp_.end() - NTAPS);
+    ASSERT(tmp_.size() == NTAPS);
+  } else {
+    const size_t headOut = (NTAPS + dec - 1) / dec;
+    const size_t stitchNeed = (headOut - 1) * dec + NTAPS + 1;
+    std::complex<float> stitch[2 * NTAPS];
+    std::memcpy(stitch, tmp_.data(), NTAPS * sizeof(std::complex<float>));
+    std::memcpy(
+        stitch + NTAPS,
+        inData,
+        (stitchNeed - NTAPS) * sizeof(std::complex<float>));
+    work(headOut * dec, stitch, fo);
+
+    const size_t bodyOut = nout - headOut;
+    if (bodyOut > 0) {
+      const size_t inOffset = headOut * dec - NTAPS;
+      work(bodyOut * dec, inData + inOffset, fo + headOut);
+    }
+
+    // Keep final NTAPS samples around
+    std::memcpy(
+        tmp_.data(),
+        inData + (nsamples - NTAPS),
+        NTAPS * sizeof(std::complex<float>));
+  }
+
+  // Return read buffer
+  qin->pushRead(std::move(input));
 
   // Publish output if applicable
   if (samplePublisher_) {
